@@ -4992,7 +4992,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             }
             false
         }
-        _ if m.ctrl && !m.alt => match vk {
+        _ if m.ctrl && !m.alt && !m.meta => match vk {
             // A copy with nothing selected in the field is for the selection
             // of the text around it, which goes on to `text::key` and
             // `selectable_view::key`: a chat's composer keeps the focus
@@ -11463,5 +11463,72 @@ mod tests {
 
             destroyed(&surface);
         }
+    }
+
+    #[test]
+    fn copy_and_select_all_require_exact_modifiers_through_full_key_dispatch() {
+        let with_mods = |vk: u16, modifiers: Modifiers| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: false,
+            sys: false,
+            time: None,
+            translated: false,
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl_meta = Modifiers {
+            ctrl: true,
+            meta: true,
+            ..Default::default()
+        };
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+
+        let surface = Surface::new(Default::default());
+        let field = NshView::new(14, nsh_core::ViewKind::Input);
+        create(&surface, &field);
+        field.insert_before(&surface.root, None);
+        let input = input_of(&field).expect("input");
+        set_focus(&surface, Some(&field));
+        value(&field, "hello", 0);
+        input.send(EM_SETSEL, 1, 3);
+        assert_eq!(input.selection(), (1, 3));
+
+        // Focused input with its own selection: extra Shift/Meta/Alt modifiers must pass through.
+        for (vk, mods) in [
+            (0x41, ctrl_shift),
+            (0x41, ctrl_meta),
+            (0x43, ctrl_shift),
+            (0x43, ctrl_meta),
+            (0x43, ctrl_alt),
+            (VK_INSERT.0, ctrl_shift),
+            (VK_INSERT.0, ctrl_meta),
+            (0x58, ctrl_meta),
+            (0x56, ctrl_meta),
+            (0x5A, ctrl_meta),
+            (0x59, ctrl_meta),
+        ] {
+            assert!(!crate::input::key(&surface, with_mods(vk, mods)));
+            assert_eq!(input.selection(), (1, 3));
+        }
+        // Exact Ctrl+A selects all in the focused field through full dispatch.
+        assert!(crate::input::key(&surface, with_mods(0x41, ctrl)));
+        assert_eq!(input.selection(), (0, 5));
+
+        destroyed(&surface);
     }
 }
