@@ -146,6 +146,106 @@ fn an_overlay_given_a_hint_moves_its_siblings_up() {
     kept_positions_match_counted(&mut c, 2);
 }
 
+/// A native component named `nsh/context-menu` on a later commit stops
+/// counting among its siblings: `last:`/`only:`/`first:` and `space-*`
+/// margins all update even when the parent's child count did not change.
+#[test]
+fn a_component_named_context_menu_later_updates_sibling_positions_and_spacing() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "space-y-4");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            class_op(
+                4,
+                "w-10 h-4 first:opacity-50 last:opacity-25 only:opacity-10",
+            ),
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::Native,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 6,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    let k4 = c.key(4).unwrap();
+    let before_pos = c.nodes[k4 as usize].position_used;
+    assert!(
+        c.nodes[k4 as usize].spaced(),
+        "first child carries space-y margin before trailing component is named"
+    );
+
+    c.apply(Op::SetProp {
+        id: 6,
+        prop: Prop::Component(crate::platform::CONTEXT_MENU_COMPONENT.into()),
+    })
+    .unwrap();
+    c.commit();
+    assert_ne!(c.nodes[k4 as usize].position_used, before_pos);
+    assert!(
+        !c.nodes[k4 as usize].spaced(),
+        "only remaining element child must drop trailing space-y margin"
+    );
+    kept_positions_match_counted(&mut c, 2);
+
+    // Leading component late-named: drops its own space-y margin and promotes
+    // the following sibling to first/only.
+    let mut c2 = core();
+    view_with_classes(&mut c2, 12, "space-y-4");
+    apply(
+        &mut c2,
+        vec![
+            Op::Create {
+                id: 14,
+                tag: Tag::Native,
+            },
+            Op::Insert {
+                parent: 12,
+                child: 14,
+                before: None,
+            },
+            Op::Create {
+                id: 16,
+                tag: Tag::View,
+            },
+            class_op(16, "w-10 h-4 first:opacity-50 only:opacity-10"),
+            Op::Insert {
+                parent: 12,
+                child: 16,
+                before: None,
+            },
+        ],
+    );
+    c2.commit();
+    let k14 = c2.key(14).unwrap();
+    let k16 = c2.key(16).unwrap();
+    let before_second = c2.nodes[k16 as usize].position_used;
+    assert!(c2.nodes[k14 as usize].spaced());
+
+    c2.apply(Op::SetProp {
+        id: 14,
+        prop: Prop::Component(crate::platform::CONTEXT_MENU_COMPONENT.into()),
+    })
+    .unwrap();
+    c2.commit();
+    assert!(!c2.nodes[k14 as usize].spaced());
+    assert_ne!(c2.nodes[k16 as usize].position_used, before_second);
+    kept_positions_match_counted(&mut c2, 12);
+}
+
 /// Rows mounted one insert at a time have their positions looked at
 /// once per parent before the commit styles them: the siblings looked
 /// at grow with the rows, not with their square.

@@ -2597,6 +2597,8 @@ impl<M: TextEngine> Core<M> {
                 // component's host): the platform knows it by its own.
                 let id = node.id;
                 let created = node.created;
+                let parent = node.parent;
+                let mut named_context_menu = false;
                 if let Some(component) = node.rare.as_deref_mut().and_then(|r| r.component.as_mut())
                 {
                     match &component.name {
@@ -2605,6 +2607,7 @@ impl<M: TextEngine> Core<M> {
                         // host's place, which is made first): the platform
                         // is told now, and gets every prop again after it.
                         None if created => {
+                            named_context_menu = &*name == crate::platform::CONTEXT_MENU_COMPONENT;
                             component.name = Some(name.clone());
                             component.changed =
                                 component.props.iter().map(|(k, _)| k.clone()).collect();
@@ -2615,13 +2618,26 @@ impl<M: TextEngine> Core<M> {
                                 flags |= dirty::ANIMATION;
                             }
                         }
-                        None => component.name = Some(name),
+                        None => {
+                            named_context_menu = &*name == crate::platform::CONTEXT_MENU_COMPONENT;
+                            component.name = Some(name);
+                        }
                         Some(old) if *old != name => log::warn!(
                             target: "js",
                             "a native component cannot change from `{old}` to `{name}`; render a new element"
                         ),
                         Some(_) => {}
                     }
+                }
+                if named_context_menu && parent != NO_KEY {
+                    if self.nodes[parent as usize]
+                        .positional
+                        .has(Positional::CHILDREN)
+                    {
+                        self.positional_parents.remove(&parent);
+                        self.queue_positions(parent);
+                    }
+                    self.queue_spacing(parent, key, None);
                 }
             }
             Prop::ComponentPropBinding(name, value) => {

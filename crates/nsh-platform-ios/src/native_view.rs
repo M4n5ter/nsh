@@ -1604,6 +1604,11 @@ impl NshView {
         self.ivars().props.borrow().context_menu.clone()
     }
 
+    /// Link destination carried by the view (`ViewProps::href`).
+    pub(crate) fn href(&self) -> Option<Arc<str>> {
+        self.ivars().props.borrow().href.clone()
+    }
+
     /// The view is a text that continues the one before it
     /// (`ViewProps::continues_text`: a wrapped line's later part).
     pub(crate) fn continues_text(&self) -> bool {

@@ -2648,7 +2648,14 @@ impl<M: TextEngine> Core<M> {
     /// not a raw text, a tooltip's overlay or a scroll view's built-in bar.
     pub(super) fn is_element_child(&self, key: Key) -> bool {
         let node = &self.nodes[key as usize];
-        node.kind != Kind::RawText && !node.decoration && !self.is_tooltip_overlay(key)
+        node.kind != Kind::RawText
+            && !node.decoration
+            && !self.is_tooltip_overlay(key)
+            && !node
+                .rare
+                .as_deref()
+                .and_then(|r| r.component.as_ref())
+                .is_some_and(|c| c.name.as_deref() == Some(crate::platform::CONTEXT_MENU_COMPONENT))
     }
 
     /// `parent`'s children changed (`moved` joined it, or one left): the

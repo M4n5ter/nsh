@@ -932,6 +932,35 @@ impl TextView {
         text.link_at(u32::try_from(index).ok()?).copied()
     }
 
+    /// The innermost link span with a non-blank `href` under `point` (view
+    /// coordinates), together with its URL and the `AttributedText` snapshot it
+    /// belongs to.
+    pub(crate) fn link_with_href_at(
+        &self,
+        point: CGPoint,
+    ) -> Option<(TextLink, Arc<str>, Arc<AttributedText>)> {
+        let text = self.ivars().text.borrow().clone()?;
+        if text.links.is_empty() || text.link_hrefs.is_empty() {
+            return None;
+        }
+        let layout = self.ivars().layout.borrow();
+        let (layout, content) = layout.as_ref()?;
+        let layout = layout.downcast::<CoreTextLayout>()?;
+        let index = layout.char_at(CGPoint::new(
+            point.x - content.origin.x.0 as CGFloat,
+            point.y - content.origin.y.0 as CGFloat,
+        ))?;
+        let index = u32::try_from(index).ok()?;
+        let (i, link) = text
+            .links
+            .iter()
+            .enumerate()
+            .filter(|(i, l)| index >= l.start && index < l.end && text.link_href(*i).is_some())
+            .min_by_key(|(_, l)| l.end - l.start)?;
+        let href = text.link_href(i).filter(|href| !href.trim().is_empty())?;
+        Some((*link, Arc::from(href), text))
+    }
+
     fn has_text(&self) -> bool {
         self.ivars()
             .text

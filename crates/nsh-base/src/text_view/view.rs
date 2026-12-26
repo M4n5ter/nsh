@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use nsh_core::{
-    ResizeMode,
+    JsonValue, PointerEvents, ResizeMode, TouchEvent,
     color::Hsla,
     desktop::MenuRole,
     element::{
@@ -12,6 +12,7 @@ use nsh_core::{
     },
     geometry::{DefiniteLength, Edges, Length},
     keymap::Modifiers,
+    platform::{CONTEXT_MENU_COMPONENT, Os},
     prelude::*,
 };
 
@@ -83,17 +84,20 @@ pub struct TextViewProps {
     /// it), while anchors in the document (`#…`) are only reported.
     #[prop(default)]
     pub links: Prop<TextViewLinks>,
-    /// The items of the menu a right click opens on the desktops, in
-    /// order. Built in: `{ id: "openLink" }` (does what a press on the link
-    /// does) and `{ id: "copyLink" }` (copies its URL), shown over a link;
-    /// `{ id: "copy" }`, the platform's Copy of the selection. Other ids are
-    /// the app's, shown everywhere in the view. Every choice is reported
+    /// The items of the menu opened by a right click on desktops or a long
+    /// press on a link on iOS and Android, in order. Built in:
+    /// `{ id: "openLink" }` (does what a press on the link does) and
+    /// `{ id: "copyLink" }` (copies its URL), shown over a link;
+    /// `{ id: "copy" }`, the platform's Copy of the selection (desktops
+    /// only). Other ids are the app's, shown everywhere in the view on
+    /// desktops and over links on iOS and Android. Every choice is reported
     /// (`onContextMenuSelect`). A `label` replaces a built-in item's own;
     /// `linkSchemes` restricts an item to links with one of those schemes,
     /// `"path"` matching paths.
     /// The default is the link's two items; `[]` leaves every right click
-    /// to the platform. Whether the text outside links listens (an item
-    /// that is not a link's) is read when the view is made.
+    /// and long press to the platform. On desktops, whether the text outside
+    /// links listens (an item that is not a link's) is read when the view is
+    /// made.
     #[prop(default = default_context_menu())]
     pub context_menu: Prop<Vec<TextViewMenuItem>>,
     /// Whether code blocks show the scroll indicator of their horizontal
@@ -231,29 +235,7 @@ impl TextViewMenuItem {
         let Some(schemes) = &self.link_schemes else {
             return url.is_some() || (self.id != Self::OPEN_LINK && self.id != Self::COPY_LINK);
         };
-        let Some(url) = url.map(str::trim) else {
-            return false;
-        };
-        if url.is_empty() || url.starts_with(['#', '?']) {
-            return false;
-        }
-        // `None`: a path (no scheme), matched by `"path"`.
-        let scheme = match url.split_once(':') {
-            Some((drive, tail)) if drive.len() == 1 && tail.starts_with(['/', '\\']) => None,
-            Some((name, _))
-                if name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
-            {
-                Some(name)
-            }
-            _ => None,
-        };
-        schemes.iter().any(|s| match scheme {
-            Some(scheme) => s.as_ref() != "path" && s.eq_ignore_ascii_case(scheme),
-            None => s.as_ref() == "path",
-        })
+        url.is_some_and(|url| link_url_matches_schemes(url, Some(schemes.as_slice())))
     }
 }
 
@@ -673,14 +655,139 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         found: found.clone(),
         blocks: blocks.clone(),
     });
-    // The text outside links listens only when the items have some for it:
-    // without a listener the platform's own menu shows there.
-    let text_menu = context_menu(
-        &props.context_menu.get_untracked(),
-        None,
-        cx,
-        TextViewLinks::Report,
-    );
+    let platform_os = os();
+    let touch_link_menu = matches!(platform_os, Os::Ios | Os::Android);
+    let android_link_menu = (platform_os == Os::Android).then(|| signal(None::<ActiveLinkMenu>));
+    // On iOS and Android, app items show only over links so long-pressing
+    // elsewhere keeps native text selection. On desktops, text outside links
+    // listens only when items apply there.
+    let text_menu = if touch_link_menu {
+        None
+    } else {
+        context_menu(
+            &props.context_menu.get_untracked(),
+            None,
+            cx,
+            TextViewLinks::Report,
+        )
+    };
+    let mobile_link_menu = match platform_os {
+        Os::Ios => {
+            // Keep the component mounted while a link menu is open even if the
+            // document recycles to link-free content before dismissal finishes.
+            let ios_open = signal(false);
+            Some(
+                when(
+                    move || {
+                        ios_open.get()
+                            || props.context_menu.with(|items| {
+                                has_any_touch_link_item(items)
+                                    && document.with(|doc| parsed_has_touch_link(doc, items))
+                            })
+                    },
+                    move || {
+                        native(CONTEXT_MENU_COMPONENT)
+                            .absolute()
+                            .size_0()
+                            .pointer_events(PointerEvents::None)
+                            .prop("linkItems", move || {
+                                props.context_menu.with(|items| ios_link_items_json(items))
+                            })
+                            .on_native_event(move |event: &NativeEvent| match &*event.name {
+                                "open" => ios_open.set(true),
+                                "close" => ios_open.set(false),
+                                "select" => {
+                                    if let Some(obj) = event.data.as_object()
+                                        && let Some(id) = obj.get("id").and_then(JsonValue::as_str)
+                                        && let Some(url) =
+                                            obj.get("url").and_then(JsonValue::as_str)
+                                    {
+                                        select_context_menu_item(
+                                            cx,
+                                            props.links.get_untracked(),
+                                            SharedString::from(id.to_owned()),
+                                            Some(SharedString::from(url.to_owned())),
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            })
+                    },
+                )
+                .into_element(),
+            )
+        }
+        Os::Android => {
+            let active = android_link_menu.expect("android_link_menu on Android");
+            Some(
+                when(
+                    move || active.with(Option::is_some),
+                    move || {
+                        native(CONTEXT_MENU_COMPONENT)
+                            .absolute()
+                            .size_0()
+                            .pointer_events(PointerEvents::None)
+                            .prop("items", move || {
+                                active.with(|menu| match menu {
+                                    Some(menu) => JsonValue::Array(
+                                        menu.items
+                                            .iter()
+                                            .map(|(id, label)| {
+                                                serde_json::json!({
+                                                    "id": id.as_ref(),
+                                                    "label": label.as_ref(),
+                                                })
+                                            })
+                                            .collect(),
+                                    ),
+                                    None => JsonValue::Array(Vec::new()),
+                                })
+                            })
+                            .prop("title", move || {
+                                active.with(|menu| {
+                                    menu.as_ref()
+                                        .and_then(|m| m.title.as_deref())
+                                        .map_or(JsonValue::Null, JsonValue::from)
+                                })
+                            })
+                            .prop("at", move || {
+                                active.with(|menu| match menu.as_ref().map(|m| m.at) {
+                                    Some(at) => serde_json::json!({ "x": at.x.0, "y": at.y.0 }),
+                                    None => JsonValue::Null,
+                                })
+                            })
+                            .prop("open", move || {
+                                JsonValue::Bool(active.with(Option::is_some))
+                            })
+                            .on_native_event(move |event: &NativeEvent| match &*event.name {
+                                "select" => {
+                                    if let Some(id) = event.data.as_str() {
+                                        let url = active.with_untracked(|menu| {
+                                            menu.as_ref().map(|m| m.url.clone())
+                                        });
+                                        active.set(None);
+                                        if let Some(url) = url {
+                                            select_context_menu_item(
+                                                cx,
+                                                props.links.get_untracked(),
+                                                SharedString::from(id.to_owned()),
+                                                Some(url),
+                                            );
+                                        }
+                                    }
+                                }
+                                "close" => {
+                                    active.set(None);
+                                }
+                                _ => {}
+                            })
+                    },
+                )
+                .into_element(),
+            )
+        }
+        _ => None,
+    };
     view()
         .when_some(text_menu, |v, menu| v.on_context_menu(menu))
         .flex_col()
@@ -798,7 +905,14 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     .__pass_position(true)
                     .element_ref(&root)
                     .child(dynamic(move || {
-                        let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, found.clone());
+                        let cx = Cx::read(
+                            &props,
+                            cx,
+                            plugins.clone(),
+                            math_loaded,
+                            found.clone(),
+                            android_link_menu,
+                        );
                         if !is_terminal()
                             && props.options.get().streaming
                             && cx.render_table_actions.is_none()
@@ -830,7 +944,14 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             if notes.is_empty() {
                 return None;
             }
-            let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, found.clone());
+            let cx = Cx::read(
+                &props,
+                cx,
+                plugins.clone(),
+                math_loaded,
+                found.clone(),
+                android_link_menu,
+            );
             cx.task.set(tasks.get());
             // A terminal's blank row before them, as before a block.
             let footnotes = view()
@@ -860,6 +981,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     })),
             )
         }))
+        .when_some(mobile_link_menu, |v, menu| v.child(menu))
 }
 
 /// Syntax highlighting of code blocks, for Rust views: given to the text
@@ -964,9 +1086,12 @@ struct Cx {
     highlighter: Option<CodeHighlighter>,
     links: TextViewLinks,
     context_menu: Vec<TextViewMenuItem>,
+    context_menu_prop: Prop<Vec<TextViewMenuItem>>,
     scope: Scope<TextViewEvent>,
     /// The texts holding search matches (`revealRange`).
     found: Found,
+    /// Snapshotted link menu open on Android (`None` on other platforms).
+    android_link_menu: Option<Signal<Option<ActiveLinkMenu>>>,
 }
 
 impl Cx {
@@ -976,6 +1101,7 @@ impl Cx {
         plugins: Rc<MarkdownPlugins>,
         math_loaded: Signal<bool>,
         found: Found,
+        android_link_menu: Option<Signal<Option<ActiveLinkMenu>>>,
     ) -> Self {
         Self {
             classes: props.classes.get(),
@@ -1004,8 +1130,10 @@ impl Cx {
             link: std::cell::RefCell::new(None),
             links: props.links.get(),
             context_menu: props.context_menu.get(),
+            context_menu_prop: props.context_menu,
             scope,
             found,
+            android_link_menu,
         }
     }
 
@@ -1025,17 +1153,80 @@ impl Cx {
     }
 
     /// The context menu of a link to `url` (none outside links), when its
-    /// items have any for it.
+    /// items have any for it. On iOS, `UIContextMenuInteraction` owns both
+    /// long-press and secondary-click menus directly; on Android, a secondary
+    /// click opens the same system popup as a long press.
     fn link_menu(
         &self,
         url: Option<SharedString>,
     ) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
+        if os() == Os::Ios {
+            return None;
+        }
         if let Some(ref href) = url
             && !has_link_url(href)
         {
             return None;
         }
-        context_menu(&self.context_menu, url, self.scope, self.links)
+        let action = if let Some(active) = self.android_link_menu {
+            let url = url?;
+            if !has_touch_link_items(&self.context_menu, &url) {
+                return None;
+            }
+            LinkContextMenu::Android {
+                active,
+                context_menu: self.context_menu_prop,
+                url,
+            }
+        } else {
+            let items: Vec<_> = self
+                .context_menu
+                .iter()
+                .filter(|item| item.visible_for(url.as_deref()))
+                .map(|item| (item.id.clone(), item.label.clone()))
+                .collect();
+            if items.is_empty() {
+                return None;
+            }
+            LinkContextMenu::Desktop {
+                items,
+                url,
+                scope: self.scope,
+                links: self.links,
+            }
+        };
+        Some(move |e: &ContextMenuEvent| action.open(e.page_position))
+    }
+
+    /// Long-press handler for a link on Android when any touch link menu items
+    /// apply to `url`. Returns `None` outside Android or when no items apply so
+    /// native text selection stays active.
+    fn link_long_press(&self, url: SharedString) -> Option<impl Fn(&PressEvent) + Clone + 'static> {
+        let active = self.android_link_menu?;
+        if !has_touch_link_items(&self.context_menu, &url) {
+            return None;
+        }
+        let context_menu = self.context_menu_prop;
+        Some(move |e: &PressEvent| {
+            open_android_link_menu(active, context_menu, &url, e.page_position);
+        })
+    }
+
+    /// Claims a starting touch on an eligible link on iOS and Android so an
+    /// enclosing `ContextMenu` does not arm its touch-hold timer on the same
+    /// finger and open a second menu.
+    fn link_touch_claim(
+        &self,
+        url: &str,
+    ) -> Option<(ElementRef, impl Fn(&TouchEvent) + Clone + 'static)> {
+        if !matches!(os(), Os::Ios | Os::Android) || !has_touch_link_items(&self.context_menu, url)
+        {
+            return None;
+        }
+        let link_ref = element_ref();
+        Some((link_ref, move |e: &TouchEvent| {
+            crate::menu::claim_touch_hold(e, link_ref.node());
+        }))
     }
 
     /// Marks generated document chrome (list markers, task boxes, alert
@@ -2853,10 +3044,21 @@ impl Cx {
                     .role(AccessibilityRole::Link)
                     .when_some(title.clone(), |t, title| t.hint(title))
                     .when_some(hint, |t, hint| t.child(hint))
-                    // Where it goes, as data for the platform (the web
-                    // draws its characters as an `<a href>`), as a `Link`
-                    // carries its `href`.
-                    .__link_href(Reactive::Static(Some(url.clone())))
+                    // Where it goes, as data for the platform (the web draws
+                    // its characters as an `<a href>`, iOS lifts eligible link
+                    // menus). On iOS, omit `href` when this `TextView` has no
+                    // matching link menu items so an enclosing `TextView`
+                    // cannot claim links belonging to a nested `TextView`.
+                    .__link_href(Reactive::Static(
+                        (os() != Os::Ios || has_touch_link_items(&self.context_menu, &url))
+                            .then(|| url.clone()),
+                    ))
+                    .when_some(self.link_touch_claim(&url), |t, (r, touch)| {
+                        t.element_ref(&r).on_touch(touch)
+                    })
+                    .when_some(self.link_long_press(url.clone()), |t, press| {
+                        t.on_long_press(press)
+                    })
                     .when_some(self.link_menu(Some(url.clone())), |t, menu| {
                         t.on_context_menu(menu)
                     })
@@ -2994,6 +3196,17 @@ impl Cx {
                 HintAt::Link,
             ))
         });
+        let ios_link_href = (os() == Os::Ios && link.is_some()).then(|| {
+            link.as_ref()
+                .map(|(url, _)| url.clone())
+                .filter(|url| has_touch_link_items(&self.context_menu, url))
+        });
+        let link_touch_claim = link
+            .as_ref()
+            .and_then(|(url, _)| self.link_touch_claim(url));
+        let link_long_press = link
+            .as_ref()
+            .and_then(|(url, _)| self.link_long_press(url.clone()));
         let link_menu = link
             .as_ref()
             .and_then(|(url, _)| self.link_menu(Some(url.clone())));
@@ -3031,6 +3244,13 @@ impl Cx {
                     };
                     wrapper
                         .on_press(press)
+                        .when_some(ios_link_href, |v, href| {
+                            v.__link_href(Reactive::Static(href))
+                        })
+                        .when_some(link_touch_claim, |v, (r, touch)| {
+                            v.element_ref(&r).on_touch(touch)
+                        })
+                        .when_some(link_long_press, |v, press| v.on_long_press(press))
                         .when_some(link_menu, |v, menu| v.on_context_menu(menu))
                         .child(el)
                         // The view taking the press is the image's anchor.
@@ -3119,6 +3339,13 @@ impl Cx {
                     None => el.role(AccessibilityRole::Image),
                 };
                 let el = el
+                    .when_some(ios_link_href, |el, href| {
+                        el.__link_href(Reactive::Static(href))
+                    })
+                    .when_some(link_touch_claim, |el, (r, touch)| {
+                        el.element_ref(&r).on_touch(touch)
+                    })
+                    .when_some(link_long_press, |el, press| el.on_long_press(press))
                     .when_some(link_menu, |el, menu| el.on_context_menu(menu))
                     .when_some(hint, |el, hint| el.tooltip(hint));
                 let alt = image.alt.clone();
@@ -3146,6 +3373,13 @@ impl Cx {
             None => el.role(AccessibilityRole::Image),
         };
         let el = el
+            .when_some(ios_link_href, |el, href| {
+                el.__link_href(Reactive::Static(href))
+            })
+            .when_some(link_touch_claim, |el, (r, touch)| {
+                el.element_ref(&r).on_touch(touch)
+            })
+            .when_some(link_long_press, |el, press| el.on_long_press(press))
             .when_some(link_menu, |el, menu| el.on_context_menu(menu))
             .when_some(hint, |el, hint| el.tooltip(hint));
         let alt = image.alt.clone();
@@ -3217,6 +3451,311 @@ fn has_link_url(url: &str) -> bool {
     !url.trim().is_empty()
 }
 
+/// A link context menu open on Android: snapshots the URL and items at open
+/// time so edits or row recycles while the menu is up still act on that link.
+#[derive(Clone, PartialEq)]
+struct ActiveLinkMenu {
+    url: SharedString,
+    title: Option<String>,
+    items: Vec<(SharedString, SharedString)>,
+    at: Point<Points>,
+}
+
+/// Link context-menu handler shared between desktop popup menus and Android
+/// secondary-click popups.
+#[derive(Clone)]
+enum LinkContextMenu {
+    Desktop {
+        items: Vec<(SharedString, Option<SharedString>)>,
+        url: Option<SharedString>,
+        scope: Scope<TextViewEvent>,
+        links: TextViewLinks,
+    },
+    Android {
+        active: Signal<Option<ActiveLinkMenu>>,
+        context_menu: Prop<Vec<TextViewMenuItem>>,
+        url: SharedString,
+    },
+}
+
+impl LinkContextMenu {
+    fn open(&self, at: Point<Points>) {
+        match self {
+            Self::Desktop {
+                items,
+                url,
+                scope,
+                links,
+            } => open_desktop_context_menu(items, url, *scope, *links, at),
+            Self::Android {
+                active,
+                context_menu,
+                url,
+            } => open_android_link_menu(*active, *context_menu, url, at),
+        }
+    }
+}
+
+fn open_android_link_menu(
+    active: Signal<Option<ActiveLinkMenu>>,
+    context_menu: Prop<Vec<TextViewMenuItem>>,
+    url: &SharedString,
+    at: Point<Points>,
+) {
+    let items = context_menu.with_untracked(|items| touch_link_items(items, url));
+    if items.is_empty() {
+        return;
+    }
+    active.set(Some(ActiveLinkMenu {
+        url: url.clone(),
+        title: link_menu_origin(url),
+        items,
+        at,
+    }));
+}
+
+fn select_context_menu_item(
+    scope: Scope<TextViewEvent>,
+    links: TextViewLinks,
+    id: SharedString,
+    url: Option<SharedString>,
+) {
+    match (&*id, &url) {
+        (TextViewMenuItem::OPEN_LINK, Some(url)) if has_link_url(url) => {
+            press_link(scope, links, url, Modifiers::default());
+        }
+        (TextViewMenuItem::COPY_LINK, Some(url)) if has_link_url(url) => {
+            drop(set_clipboard_text(url.to_string()));
+        }
+        _ => {}
+    }
+    scope.emit(TextViewEvent::ContextMenuSelect(
+        TextViewContextMenuSelectEvent { id, url },
+    ));
+}
+
+fn menu_item_label(item: &TextViewMenuItem) -> SharedString {
+    if let Some(label) = &item.label {
+        return label.clone();
+    }
+    match item.id.as_ref() {
+        TextViewMenuItem::OPEN_LINK => SharedString::from("Open Link"),
+        TextViewMenuItem::COPY_LINK => SharedString::from("Copy Link"),
+        _ => item.id.clone(),
+    }
+}
+
+/// Whether a non-blank link `url` satisfies an item's `linkSchemes` filter
+/// (`None` matches any non-blank URL; `Some(schemes)` matches the parsed
+/// scheme case-insensitively or `"path"` for relative/drive paths, rejecting
+/// `#fragment` and `?query`).
+#[doc(hidden)]
+pub fn link_url_matches_schemes<S: AsRef<str>>(url: &str, schemes: Option<&[S]>) -> bool {
+    let url = url.trim();
+    if url.is_empty() {
+        return false;
+    }
+    let Some(schemes) = schemes else {
+        return true;
+    };
+    if url.starts_with(['#', '?']) {
+        return false;
+    }
+    // `None`: a path (no scheme), matched by `"path"`.
+    let scheme = match url.split_once(':') {
+        Some((drive, tail)) if drive.len() == 1 && tail.starts_with(['/', '\\']) => None,
+        Some((name, _))
+            if name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
+        {
+            Some(name)
+        }
+        _ => None,
+    };
+    schemes.iter().any(|s| match scheme {
+        Some(scheme) => s.as_ref() != "path" && s.as_ref().eq_ignore_ascii_case(scheme),
+        None => s.as_ref() == "path",
+    })
+}
+
+fn has_any_touch_link_item(items: &[TextViewMenuItem]) -> bool {
+    items.iter().any(|item| {
+        item.id != TextViewMenuItem::COPY
+            && item.link_schemes.as_ref().is_none_or(|s| !s.is_empty())
+    })
+}
+
+fn has_touch_link_items(items: &[TextViewMenuItem], url: &str) -> bool {
+    has_link_url(url)
+        && items
+            .iter()
+            .any(|item| item.id != TextViewMenuItem::COPY && item.visible_for(Some(url)))
+}
+
+fn inlines_have_touch_link(inlines: &[Inline], items: &[TextViewMenuItem]) -> bool {
+    inlines.iter().any(|inline| match inline {
+        Inline::Link { url, content, .. } => {
+            has_touch_link_items(items, url) || inlines_have_touch_link(content, items)
+        }
+        Inline::Strong { content }
+        | Inline::Emphasis { content }
+        | Inline::Strikethrough { content }
+        | Inline::Underline { content }
+        | Inline::Highlight { content, .. }
+        | Inline::SearchMatch { content, .. }
+        | Inline::TextStyle { content, .. }
+        | Inline::Superscript { content }
+        | Inline::Subscript { content }
+        | Inline::Small { content } => inlines_have_touch_link(content, items),
+        Inline::Custom(node) => {
+            inlines_have_touch_link(&node.content, items)
+                || blocks_have_touch_link(&node.children, items)
+        }
+        Inline::Text { .. }
+        | Inline::Code { .. }
+        | Inline::Keyboard { .. }
+        | Inline::Image(_)
+        | Inline::Math { .. }
+        | Inline::Break
+        | Inline::FootnoteReference { .. } => false,
+    })
+}
+
+fn block_has_touch_link(block: &Block, items: &[TextViewMenuItem]) -> bool {
+    match block {
+        Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
+            inlines_have_touch_link(content, items)
+        }
+        Block::Blockquote { children, .. } => blocks_have_touch_link(children, items),
+        Block::List {
+            items: list_items, ..
+        } => list_items
+            .iter()
+            .any(|item| blocks_have_touch_link(&item.children, items)),
+        Block::Table(table) => table.all_rows().any(|row| {
+            row.iter()
+                .any(|cell| inlines_have_touch_link(&cell.content, items))
+        }),
+        Block::Details {
+            summary, children, ..
+        } => inlines_have_touch_link(summary, items) || blocks_have_touch_link(children, items),
+        Block::Custom(node) => {
+            inlines_have_touch_link(&node.content, items)
+                || blocks_have_touch_link(&node.children, items)
+        }
+        Block::CodeBlock(code) => {
+            annotated(code).is_some_and(|content| inlines_have_touch_link(content, items))
+        }
+        Block::Math { .. } | Block::Rule => false,
+    }
+}
+
+fn blocks_have_touch_link(blocks: &[Block], items: &[TextViewMenuItem]) -> bool {
+    blocks
+        .iter()
+        .any(|block| block_has_touch_link(block, items))
+}
+
+fn parsed_has_touch_link(doc: &Parsed, items: &[TextViewMenuItem]) -> bool {
+    doc.blocks.iter().any(|b| block_has_touch_link(b, items))
+        || doc
+            .footnotes
+            .iter()
+            .any(|note| blocks_have_touch_link(&note.children, items))
+}
+
+/// Items of `items` that apply to a link `url` on touch screens: selection
+/// `copy` is excluded and `linkSchemes` filters as on desktop.
+fn touch_link_items(items: &[TextViewMenuItem], url: &str) -> Vec<(SharedString, SharedString)> {
+    if !has_link_url(url) {
+        return Vec::new();
+    }
+    items
+        .iter()
+        .filter(|item| item.id != TextViewMenuItem::COPY && item.visible_for(Some(url)))
+        .map(|item| (item.id.clone(), menu_item_label(item)))
+        .collect()
+}
+
+/// Serializes touch-eligible link menu items for iOS `CONTEXT_MENU_COMPONENT`
+/// (`linkItems`), preserving `linkSchemes` (`None` vs `Some([])`) so iOS
+/// filters against the hit link synchronously in `UIContextMenuInteraction`.
+fn ios_link_items_json(items: &[TextViewMenuItem]) -> JsonValue {
+    JsonValue::Array(
+        items
+            .iter()
+            .filter(|item| item.id != TextViewMenuItem::COPY)
+            .map(|item| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("id".into(), JsonValue::from(item.id.as_ref()));
+                obj.insert(
+                    "label".into(),
+                    JsonValue::from(menu_item_label(item).as_ref()),
+                );
+                if let Some(schemes) = &item.link_schemes {
+                    obj.insert(
+                        "schemes".into(),
+                        JsonValue::Array(
+                            schemes
+                                .iter()
+                                .map(|s| JsonValue::from(s.as_ref()))
+                                .collect(),
+                        ),
+                    );
+                }
+                JsonValue::Object(obj)
+            })
+            .collect(),
+    )
+}
+
+/// Origin-only destination header for a mobile link context menu:
+/// `hint_url`'s authority head with any `user:password@` stripped, or `None`
+/// for URLs without a host (such as `mailto:`, `file:///...`, paths, or
+/// document `#anchors`).
+#[doc(hidden)]
+pub fn link_menu_origin(url: &str) -> Option<String> {
+    let (head, _) = nsh_core::open_url::hint_url(url, 128)?;
+    let sep = head.find("//")?;
+    let prefix = &head[..sep + 2];
+    let authority = &head[sep + 2..];
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, after)| after);
+    (!host_port.is_empty()).then(|| format!("{prefix}{host_port}"))
+}
+
+fn open_desktop_context_menu(
+    items: &[(SharedString, Option<SharedString>)],
+    url: &Option<SharedString>,
+    scope: Scope<TextViewEvent>,
+    links: TextViewLinks,
+    at: Point<Points>,
+) {
+    let menu = items
+        .iter()
+        .map(|(item_id, label)| {
+            let id = item_id.clone();
+            let url = url.clone();
+            let chosen = move || select_context_menu_item(scope, links, id.clone(), url.clone());
+            let entry = match item_id.as_ref() {
+                TextViewMenuItem::OPEN_LINK => MenuItem::new("Open Link"),
+                TextViewMenuItem::COPY_LINK => MenuItem::new("Copy Link"),
+                TextViewMenuItem::COPY => MenuItem::role(MenuRole::Copy),
+                other => MenuItem::new(other),
+            };
+            let entry = match label {
+                Some(label) => entry.label(label.to_string()),
+                None => entry,
+            };
+            entry.on_select(chosen)
+        })
+        .collect();
+    drop(popup_menu_at(menu, at));
+}
+
 /// None when no items apply, so the platform's own menu shows.
 fn context_menu(
     items: &[TextViewMenuItem],
@@ -3233,42 +3772,7 @@ fn context_menu(
         return None;
     }
     Some(move |e: &ContextMenuEvent| {
-        let menu = items
-            .iter()
-            .map(|(item_id, label)| {
-                let id = item_id.clone();
-                let url = url.clone();
-                let chosen = move || {
-                    match (&*id, &url) {
-                        (TextViewMenuItem::OPEN_LINK, Some(url)) if has_link_url(url) => {
-                            press_link(scope, links, url, Modifiers::default())
-                        }
-                        (TextViewMenuItem::COPY_LINK, Some(url)) if has_link_url(url) => {
-                            drop(set_clipboard_text(url.to_string()))
-                        }
-                        _ => {}
-                    }
-                    scope.emit(TextViewEvent::ContextMenuSelect(
-                        TextViewContextMenuSelectEvent {
-                            id: id.clone(),
-                            url: url.clone(),
-                        },
-                    ));
-                };
-                let entry = match item_id.as_ref() {
-                    TextViewMenuItem::OPEN_LINK => MenuItem::new("Open Link"),
-                    TextViewMenuItem::COPY_LINK => MenuItem::new("Copy Link"),
-                    TextViewMenuItem::COPY => MenuItem::role(MenuRole::Copy),
-                    other => MenuItem::new(other),
-                };
-                let entry = match label {
-                    Some(label) => entry.label(label.to_string()),
-                    None => entry,
-                };
-                entry.on_select(chosen)
-            })
-            .collect();
-        drop(popup_menu_at(menu, e.page_position));
+        open_desktop_context_menu(&items, &url, scope, links, e.page_position);
     })
 }
 
@@ -4472,5 +4976,126 @@ mod tests {
         // distinct from the built-in block variant so row state is never shared.
         let custom_table = Block::Custom(CustomNode::new("table"));
         assert_ne!(BlockKey::of(0, &blocks[6]), BlockKey::of(0, &custom_table));
+    }
+
+    #[test]
+    fn link_menu_origin_and_scheme_filter_cover_edge_cases() {
+        assert_eq!(
+            link_menu_origin("https://user:secret@example.com:8443/docs?token=1#top").as_deref(),
+            Some("https://example.com:8443")
+        );
+        assert_eq!(
+            link_menu_origin("https://very_long_username:very_long_password@example.com/x")
+                .as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            link_menu_origin("//user:pass@cdn.example.com:443/a").as_deref(),
+            Some("//cdn.example.com:443")
+        );
+        assert_eq!(link_menu_origin("mailto:ada@example.com"), None);
+        assert_eq!(link_menu_origin("file:///tmp/secret.txt"), None);
+        assert_eq!(link_menu_origin("docs/intro"), None);
+        assert_eq!(link_menu_origin("#section"), None);
+
+        let none: Option<&[&str]> = None;
+        assert!(link_url_matches_schemes("https://example.com", none));
+        assert!(!link_url_matches_schemes("   ", none));
+        assert!(link_url_matches_schemes(
+            "HTTPS://example.com",
+            Some(&["https"])
+        ));
+        assert!(link_url_matches_schemes("docs/guide.md", Some(&["path"])));
+        assert!(link_url_matches_schemes("C:/docs/a.md", Some(&["path"])));
+        assert!(!link_url_matches_schemes("#anchor", Some(&["path"])));
+        assert!(!link_url_matches_schemes("?q=1", Some(&["path"])));
+        assert!(!link_url_matches_schemes(
+            "https://example.com",
+            Some(&[] as &[&str])
+        ));
+    }
+
+    #[test]
+    fn parsed_has_touch_link_walks_containers_and_respects_schemes() {
+        let defaults = default_context_menu();
+        let parser = Parser::default();
+        let parse = |md: &str| {
+            let doc = crate::text_view::markdown::parse(&parser, md);
+            Parsed {
+                blocks: doc.blocks.into_iter().map(SharedBlock::new).collect(),
+                footnotes: doc.footnotes,
+            }
+        };
+        assert!(!parsed_has_touch_link(
+            &parse("Plain text with **bold** only."),
+            &defaults
+        ));
+        assert!(parsed_has_touch_link(
+            &parse("See [docs](https://example.com)."),
+            &defaults
+        ));
+        assert!(parsed_has_touch_link(
+            &parse("> Quote with [link](https://example.com)"),
+            &defaults
+        ));
+        assert!(parsed_has_touch_link(
+            &parse("- Item with [link](https://example.com)"),
+            &defaults
+        ));
+        assert!(parsed_has_touch_link(
+            &parse("| A |\n|---|\n| [cell](https://example.com) |"),
+            &defaults
+        ));
+        assert!(parsed_has_touch_link(
+            &parse("Note[^1]\n\n[^1]: [foot](https://example.com)"),
+            &defaults
+        ));
+        assert!(!parsed_has_touch_link(
+            &parse("See [docs](https://example.com)."),
+            &[]
+        ));
+        assert!(!parsed_has_touch_link(
+            &parse("See [docs](https://example.com)."),
+            &[TextViewMenuItem::new(TextViewMenuItem::COPY)],
+        ));
+        let mut https_only = TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK);
+        https_only.link_schemes = Some(vec!["https".into()]);
+        assert!(!parsed_has_touch_link(
+            &parse("Mail [Ada](mailto:ada@example.com)."),
+            &[https_only.clone()]
+        ));
+        assert!(parsed_has_touch_link(
+            &parse("See [docs](https://example.com)."),
+            &[https_only.clone()]
+        ));
+
+        let mut code = CodeBlock::new(None, "see docs");
+        code.content = vec![
+            Inline::text("see "),
+            Inline::Link {
+                url: "https://example.com".into(),
+                title: None,
+                content: vec![Inline::text("docs")],
+            },
+        ];
+        let annotated_doc = Parsed {
+            blocks: vec![SharedBlock::new(Block::CodeBlock(code))],
+            footnotes: Vec::new(),
+        };
+        assert!(parsed_has_touch_link(&annotated_doc, &defaults));
+        assert!(parsed_has_touch_link(&annotated_doc, &[https_only]));
+        assert!(!parsed_has_touch_link(&annotated_doc, &[]));
+
+        let mut mismatched = CodeBlock::new(None, "plain code");
+        mismatched.content = vec![Inline::Link {
+            url: "https://example.com".into(),
+            title: None,
+            content: vec![Inline::text("different")],
+        }];
+        let mismatched_doc = Parsed {
+            blocks: vec![SharedBlock::new(Block::CodeBlock(mismatched))],
+            footnotes: Vec::new(),
+        };
+        assert!(!parsed_has_touch_link(&mismatched_doc, &defaults));
     }
 }

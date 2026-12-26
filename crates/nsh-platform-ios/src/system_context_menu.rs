@@ -10,32 +10,35 @@ use std::{
     cell::{Cell, RefCell},
     ptr::NonNull,
     rc::Rc,
+    sync::Arc,
 };
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
-use nsh_core::JsonValue;
+use nsh_core::{AttributedText, JsonValue};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Retained, Weak},
     runtime::ProtocolObject,
 };
-use objc2_core_foundation::CGPoint;
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSCopying, NSObject, NSObjectProtocol};
 use objc2_ui_kit::{
-    UIContextMenuConfiguration, UIContextMenuInteraction, UIContextMenuInteractionAnimating,
-    UIContextMenuInteractionAppearance, UIContextMenuInteractionCommitAnimating,
-    UIContextMenuInteractionCommitStyle, UIContextMenuInteractionDelegate, UIInteraction, UIMenu,
-    UIMenuElement, UIPreviewParameters, UIResponder, UITargetedPreview, UIView, UIViewController,
-    UIWindow,
+    UIBezierPath, UIContextMenuConfiguration, UIContextMenuInteraction,
+    UIContextMenuInteractionAnimating, UIContextMenuInteractionAppearance,
+    UIContextMenuInteractionCommitAnimating, UIContextMenuInteractionCommitStyle,
+    UIContextMenuInteractionDelegate, UIInteraction, UIMenu, UIMenuElement, UIPreviewParameters,
+    UIResponder, UITargetedPreview, UIView, UIViewController, UIWindow,
 };
 
 use crate::{
     component::{ComponentContext, ComponentFactory, NativeComponent},
     decor::PreviewBorder,
+    native_view::NshView,
     system_menu_button::{
         Choose, Chosen, Entry, keep_item_order, parse_items, update_open, whole_menu,
     },
+    text_view::TextView,
 };
 
 /// One opening of the menu. UIKit runs a chosen action's handler around
@@ -53,6 +56,8 @@ struct Opening {
 enum Choice {
     /// An action.
     Action(Chosen),
+    /// A `TextView` link menu action with the URL snapshotted at open time.
+    LinkAction { chosen: Chosen, url: String },
     /// The app's preview.
     Preview,
 }
@@ -61,9 +66,45 @@ impl Choice {
     fn tell(self, context: &ComponentContext) {
         match self {
             Choice::Action(chosen) => chosen.tell(context),
+            Choice::LinkAction { chosen, url } => {
+                context.emit("select", serde_json::json!({ "id": chosen.id, "url": url }));
+            }
             Choice::Preview => context.emit("previewPress", JsonValue::Null),
         }
     }
+}
+
+/// One `TextView` link menu item configured via the internal `linkItems` prop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinkEntry {
+    id: String,
+    label: String,
+    schemes: Option<Vec<String>>,
+}
+
+/// What UIKit lifts for a `TextView` link context menu.
+enum LinkPreviewTarget {
+    /// A link span in a `TextView`, lifted by its line rects while `text` stays current.
+    TextRange {
+        view: Weak<TextView>,
+        text: Arc<AttributedText>,
+        start: usize,
+        end: usize,
+    },
+    /// A linked image (or `renderImage` view), lifted by its outline.
+    View(Weak<UIView>),
+}
+
+/// The link the currently open `TextView` link menu was opened on.
+struct OpenLink {
+    url: String,
+    target: LinkPreviewTarget,
+}
+
+struct LinkHit {
+    url: String,
+    entries: Vec<Entry>,
+    target: LinkPreviewTarget,
 }
 
 pub(crate) struct Ivars {
@@ -72,6 +113,10 @@ pub(crate) struct Ivars {
     disabled: Cell<bool>,
     /// The app gives a preview (`ContextMenu`'s `preview`).
     previews: Cell<bool>,
+    /// True when mounted directly inside `TextView` for link context menus (`linkItems`).
+    link_mode: Cell<bool>,
+    link_items: RefCell<Vec<LinkEntry>>,
+    open_link: RefCell<Option<OpenLink>>,
     /// The menu is up: from `willDisplay` to `willEnd`.
     shown: Cell<bool>,
     /// The items changed since the opening's menu was made, before it was
@@ -184,6 +229,9 @@ define_class!(
             animator: &ProtocolObject<dyn UIContextMenuInteractionCommitAnimating>,
         ) {
             animator.setPreferredCommitStyle(UIContextMenuInteractionCommitStyle::Dismiss);
+            if self.ivars().link_mode.get() {
+                return;
+            }
             if let Some(opening) = self.ivars().opening.borrow().clone() {
                 opening.choose(Choice::Preview, &self.ivars().context);
             }
@@ -229,11 +277,15 @@ define_class!(
             // handler running later still is told at once, after it.
             let (context, opening, mtm) = (ivars.context.clone(), ivars.opening.take(), self.mtm());
             let preview_border = Rc::new(RefCell::new(ivars.preview_border.take()));
+            // Keep open_link alive through dismissal animation so dismissal_preview
+            // can animate back onto the link, then drop it on completion.
+            let menu_weak = Weak::from_retained(&self.retain());
             let close = move || {
                 let context = context.clone();
                 let opening = MainThreadBound::new(opening.clone(), mtm);
                 let preview_border = MainThreadBound::new(preview_border.clone(), mtm);
                 let ending = MainThreadBound::new(ending.clone(), mtm);
+                let open_link = MainThreadBound::new(menu_weak.clone(), mtm);
                 DispatchQueue::main().exec_async(move || {
                     let mtm = MainThreadMarker::new().expect("main queue");
                     let ending = ending.into_inner(mtm);
@@ -247,6 +299,12 @@ define_class!(
                         if let Some(choice) = opening.chosen.take() {
                             choice.tell(&context);
                         }
+                    }
+                    if let Some(menu) = open_link.into_inner(mtm).load()
+                        && !menu.ivars().shown.get()
+                        && menu.ivars().opening.borrow().is_none()
+                    {
+                        menu.ivars().open_link.replace(None);
                     }
                     context.emit("close", JsonValue::Null);
                     ending.finish();
@@ -301,6 +359,9 @@ impl NshContextMenu {
             title: RefCell::default(),
             disabled: Cell::new(false),
             previews: Cell::new(false),
+            link_mode: Cell::new(false),
+            link_items: RefCell::default(),
+            open_link: RefCell::default(),
             shown: Cell::new(false),
             stale: Cell::new(false),
             ending: Rc::default(),
@@ -316,11 +377,15 @@ impl NshContextMenu {
         this
     }
 
-    /// The view the interaction goes on: the one around the component's
-    /// container and its preview (`ContextMenu`'s wrapper), which holds the
-    /// trigger; and the wrapper.
+    /// The view the interaction goes on: in `link_mode` (`TextView`), the
+    /// parent of the component's container directly; otherwise the view around
+    /// `ContextMenu`'s wrapper (which holds the component and its preview).
     fn host(&self) -> Option<(Retained<UIView>, Retained<UIView>)> {
         let container = self.superview()?;
+        if self.ivars().link_mode.get() {
+            let host = container.superview()?;
+            return Some((host, container));
+        }
         let wrapper = container.superview()?;
         let host = wrapper.superview()?;
         Some((host, wrapper))
@@ -370,6 +435,7 @@ impl NshContextMenu {
 
     fn detach(&self) {
         self.restore_preview_border();
+        self.ivars().open_link.replace(None);
         if let Some((interaction, view)) = self.ivars().interaction.take()
             && let Some(view) = view.load()
         {
@@ -387,16 +453,98 @@ impl NshContextMenu {
     /// The menu about the trigger at `location` (in the interaction's view),
     /// none when the menu is disabled or empty, the last one is still going
     /// away, or nothing is there.
+    fn has_link_menu_at(&self, host: &UIView, location: CGPoint) -> bool {
+        let ivars = self.ivars();
+        if !ivars.link_mode.get() || ivars.disabled.get() || ivars.ending.under_way() {
+            return false;
+        }
+        let link_items = ivars.link_items.borrow();
+        !link_items.is_empty() && link_target_at(host, location, &link_items).is_some()
+    }
+
+    fn link_configuration(
+        &self,
+        interaction: &UIContextMenuInteraction,
+        location: CGPoint,
+    ) -> Option<Retained<UIContextMenuConfiguration>> {
+        let ivars = self.ivars();
+        if ivars.disabled.get() || ivars.ending.under_way() {
+            return None;
+        }
+        let host = interaction.view()?;
+        let hit = {
+            let link_items = ivars.link_items.borrow();
+            if link_items.is_empty() {
+                return None;
+            }
+            link_target_at(&host, location, &link_items)?
+        };
+        self.restore_preview_border();
+        ivars.trigger.replace(None);
+        let url = hit.url;
+        ivars.open_link.replace(Some(OpenLink {
+            url: url.clone(),
+            target: hit.target,
+        }));
+        let mtm = self.mtm();
+        let opening = Rc::new(Opening::default());
+        ivars.opening.replace(Some(opening.clone()));
+        ivars.stale.set(false);
+        let menu = self.link_menu(&opening, &url, &hit.entries);
+        let provider = RcBlock::new(move |_: NonNull<NSArray<UIMenuElement>>| {
+            Retained::as_ptr(&menu).cast_mut()
+        });
+        // SAFETY: no previewProvider (the link's own line rects or image are
+        // lifted via highlight_preview; never loads the destination URL) and an
+        // actionProvider block whose menu stays alive for the block's lifetime.
+        let configuration = unsafe {
+            UIContextMenuConfiguration::configurationWithIdentifier_previewProvider_actionProvider(
+                None,
+                std::ptr::null_mut(),
+                RcBlock::as_ptr(&provider),
+                mtm,
+            )
+        };
+        keep_item_order(&configuration);
+        Some(configuration)
+    }
+
+    fn link_menu(&self, opening: &Rc<Opening>, url: &str, entries: &[Entry]) -> Retained<UIMenu> {
+        let ivars = self.ivars();
+        let mtm = self.mtm();
+        let choose: Choose = {
+            let (opening, context) = (opening.clone(), ivars.context.clone());
+            let url = url.to_owned();
+            Rc::new(move |chosen: Chosen| {
+                opening.choose(
+                    Choice::LinkAction {
+                        chosen,
+                        url: url.clone(),
+                    },
+                    &context,
+                );
+            })
+        };
+        let title = nsh_base::text_view::link_menu_origin(url).unwrap_or_default();
+        whole_menu(&title, entries, &choose, mtm)
+    }
+
     fn configuration(
         &self,
         interaction: &UIContextMenuInteraction,
         location: CGPoint,
     ) -> Option<Retained<UIContextMenuConfiguration>> {
         let ivars = self.ivars();
+        if ivars.link_mode.get() {
+            return self.link_configuration(interaction, location);
+        }
         if ivars.disabled.get() || ivars.ending.under_way() || ivars.entries.borrow().is_empty() {
             return None;
         }
         let host = interaction.view()?;
+        if has_inner_link_menu_at(&host, location) {
+            return None;
+        }
         let (_, wrapper) = self.host()?;
         let trigger = drawn(trigger_at(&host, &wrapper, location)?);
         self.restore_preview_border();
@@ -482,6 +630,18 @@ impl NshContextMenu {
         let (Some(opening), Some(interaction)) = (opening, interaction) else {
             return;
         };
+        if ivars.link_mode.get() {
+            let Some(url) = ivars.open_link.borrow().as_ref().map(|l| l.url.clone()) else {
+                return;
+            };
+            let entries = filter_link_items(&ivars.link_items.borrow(), &url);
+            if entries.is_empty() {
+                interaction.dismissMenu();
+            } else {
+                update_open(&interaction, &self.link_menu(&opening, &url, &entries));
+            }
+            return;
+        }
         if ivars.entries.borrow().is_empty() {
             interaction.dismissMenu();
         } else {
@@ -504,26 +664,67 @@ impl NshContextMenu {
     /// (each corner as drawn), on the system's platter behind what it
     /// leaves transparent.
     fn preview(&self) -> Option<Retained<UITargetedPreview>> {
+        if self.ivars().link_mode.get() {
+            let open = self.ivars().open_link.borrow();
+            let open = open.as_ref()?;
+            return match &open.target {
+                LinkPreviewTarget::TextRange {
+                    view,
+                    text,
+                    start,
+                    end,
+                } => {
+                    let tv = view.load()?;
+                    tv.window()?;
+                    let current = tv.attributed()?;
+                    if !Arc::ptr_eq(&current, text) {
+                        return None;
+                    }
+                    let rects: Vec<CGRect> = tv
+                        .range_rects(*start, *end)
+                        .into_iter()
+                        .map(|(r, ..)| r)
+                        .collect();
+                    let path = link_rects_path(&rects)?;
+                    let mtm = self.mtm();
+                    let parameters = UIPreviewParameters::new(mtm);
+                    parameters.setVisiblePath(Some(&path));
+                    Some(UITargetedPreview::initWithView_parameters(
+                        UITargetedPreview::alloc(mtm),
+                        &tv,
+                        &parameters,
+                    ))
+                }
+                LinkPreviewTarget::View(view) => {
+                    let target = view.load()?;
+                    self.preview_view_target(&target)
+                }
+            };
+        }
         let trigger = self.ivars().trigger.borrow().as_ref()?.load()?;
+        self.preview_view_target(&trigger)
+    }
+
+    fn preview_view_target(&self, trigger: &UIView) -> Option<Retained<UITargetedPreview>> {
         trigger.window()?;
         if !self
             .ivars()
             .preview_border
             .borrow()
             .as_ref()
-            .is_some_and(|b| b.matches(&trigger))
+            .is_some_and(|b| b.matches(trigger))
         {
             self.restore_preview_border();
             self.ivars()
                 .preview_border
-                .replace(PreviewBorder::take(&trigger));
+                .replace(PreviewBorder::take(trigger));
         }
         let mtm = self.mtm();
         let parameters = UIPreviewParameters::new(mtm);
-        parameters.setVisiblePath(Some(&crate::decor::outline(&trigger)));
+        parameters.setVisiblePath(Some(&crate::decor::outline(trigger)));
         Some(UITargetedPreview::initWithView_parameters(
             UITargetedPreview::alloc(mtm),
-            &trigger,
+            trigger,
             &parameters,
         ))
     }
@@ -634,6 +835,18 @@ impl NativeComponent for SystemContextMenu {
                     self.view.update_shown();
                 }
             }
+            "linkItems" => {
+                let was_link_mode = ivars.link_mode.replace(true);
+                if !was_link_mode && self.view.window().is_some() {
+                    self.view.attach();
+                }
+                let items =
+                    parse_link_items(value.and_then(JsonValue::as_array).map_or(&[], |v| v));
+                if items != *ivars.link_items.borrow() {
+                    ivars.link_items.replace(items);
+                    self.view.update_shown();
+                }
+            }
             "title" => {
                 ivars.title.replace(
                     value
@@ -679,11 +892,205 @@ pub(crate) fn factory() -> ComponentFactory {
     })
 }
 
+/// Whether `at` (in `area`'s coordinates) sits on a `TextView` link whose
+/// `contextMenu` has applicable items (so `SelectableView` touch long-press yields).
+pub(crate) fn over_link_menu(area: &UIView, at: CGPoint) -> bool {
+    let Some(hit) = area.hitTest_withEvent(at, None) else {
+        return false;
+    };
+    let mut current = Some(hit);
+    while let Some(view) = current {
+        if let Some(menu) = link_menu_on(&view) {
+            let pt = area.convertPoint_toView(at, Some(&view));
+            return menu.has_link_menu_at(&view, pt);
+        }
+        current = view.superview();
+    }
+    false
+}
+
+/// Whether `location` in `host` hits an eligible link owned by a descendant
+/// `TextView` link menu (strictly below `host`), so an enclosing native
+/// `ContextMenu` yields to the link menu.
+fn has_inner_link_menu_at(host: &UIView, location: CGPoint) -> bool {
+    let Some(hit) = host.hitTest_withEvent(location, None) else {
+        return false;
+    };
+    let mut current = Some(hit);
+    while let Some(view) = current {
+        if std::ptr::eq::<UIView>(&*view, host) {
+            break;
+        }
+        if let Some(menu) = link_menu_on(&view) {
+            let pt = host.convertPoint_toView(location, Some(&view));
+            return menu.has_link_menu_at(&view, pt);
+        }
+        current = view.superview();
+    }
+    false
+}
+
+/// The `NshContextMenu` attached to `view` matching `pred`, if any.
+fn context_menu_on(
+    view: &UIView,
+    pred: impl Fn(&NshContextMenu) -> bool,
+) -> Option<Retained<NshContextMenu>> {
+    for interaction in view.interactions().iter() {
+        let Ok(cm) = interaction.downcast::<UIContextMenuInteraction>() else {
+            continue;
+        };
+        let Some(delegate) = cm.delegate() else {
+            continue;
+        };
+        let obj: &objc2::runtime::AnyObject = ProtocolObject::as_ref(&*delegate);
+        if let Some(menu) = obj.downcast_ref::<NshContextMenu>()
+            && pred(menu)
+        {
+            return Some(menu.retain());
+        }
+    }
+    None
+}
+
+/// The `link_mode` `NshContextMenu` attached to `view`, if any.
+fn link_menu_on(view: &UIView) -> Option<Retained<NshContextMenu>> {
+    context_menu_on(view, |menu| menu.ivars().link_mode.get())
+}
+
+/// Whether `view` owns an active non-link `NshContextMenu` (an inner
+/// `ContextMenu` with `items`), so an enclosing `TextView` link menu yields.
+fn has_active_context_menu_on(view: &UIView) -> bool {
+    context_menu_on(view, |menu| {
+        let ivars = menu.ivars();
+        !ivars.link_mode.get() && !ivars.disabled.get() && !ivars.entries.borrow().is_empty()
+    })
+    .is_some()
+}
+
+/// Finds the `TextView` link (text span or linked image) under `location` in `host`
+/// and filters `link_items` for its URL.
+fn link_target_at(host: &UIView, location: CGPoint, link_items: &[LinkEntry]) -> Option<LinkHit> {
+    let hit = host.hitTest_withEvent(location, None)?;
+    // A nested TextView owns link menus for its own subtree: check ownership
+    // up to `host` before returning a hit from a descendant view.
+    let mut reached_host = false;
+    let mut owner = Some(hit.clone());
+    while let Some(view) = owner {
+        if std::ptr::eq::<UIView>(&*view, host) {
+            reached_host = true;
+            break;
+        }
+        if link_menu_on(&view).is_some() || has_active_context_menu_on(&view) {
+            return None;
+        }
+        owner = view.superview();
+    }
+    if !reached_host {
+        return None;
+    }
+    let mut current = Some(hit);
+    while let Some(view) = current {
+        if let Some(tv) = view.downcast_ref::<TextView>() {
+            let pt = host.convertPoint_toView(location, Some(tv));
+            if let Some((link, href, text)) = tv.link_with_href_at(pt) {
+                let entries = filter_link_items(link_items, &href);
+                if entries.is_empty() {
+                    return None;
+                }
+                return Some(LinkHit {
+                    url: href.to_string(),
+                    entries,
+                    target: LinkPreviewTarget::TextRange {
+                        view: Weak::from_retained(&tv.retain()),
+                        text,
+                        start: link.start as usize,
+                        end: link.end as usize,
+                    },
+                });
+            }
+        } else if let Some(nv) = view.downcast_ref::<NshView>()
+            && let Some(href) = nv.href()
+            && !href.trim().is_empty()
+        {
+            let entries = filter_link_items(link_items, &href);
+            if entries.is_empty() {
+                return None;
+            }
+            let target = drawn(view);
+            return Some(LinkHit {
+                url: href.to_string(),
+                entries,
+                target: LinkPreviewTarget::View(Weak::from_retained(&target)),
+            });
+        }
+        if std::ptr::eq::<UIView>(&*view, host) {
+            break;
+        }
+        current = view.superview();
+    }
+    None
+}
+
+fn link_rects_path(rects: &[CGRect]) -> Option<Retained<UIBezierPath>> {
+    let mut any = false;
+    let path = UIBezierPath::bezierPath();
+    for rect in rects {
+        if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+            continue;
+        }
+        let padded = CGRect::new(
+            CGPoint::new(rect.origin.x - 0.5, rect.origin.y - 1.0),
+            CGSize::new(rect.size.width + 1.0, rect.size.height + 2.0),
+        );
+        let radius = 4.0_f64
+            .min(padded.size.width / 2.0)
+            .min(padded.size.height / 2.0);
+        path.appendPath(&UIBezierPath::bezierPathWithRoundedRect_cornerRadius(
+            padded, radius,
+        ));
+        any = true;
+    }
+    any.then_some(path)
+}
+
+fn parse_link_items(items: &[JsonValue]) -> Vec<LinkEntry> {
+    items
+        .iter()
+        .filter_map(JsonValue::as_object)
+        .filter_map(|item| {
+            let id = item.get("id").and_then(JsonValue::as_str)?.to_owned();
+            let label = item
+                .get("label")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(&id)
+                .to_owned();
+            let schemes = item
+                .get("schemes")
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                });
+            Some(LinkEntry { id, label, schemes })
+        })
+        .collect()
+}
+
+fn filter_link_items(items: &[LinkEntry], url: &str) -> Vec<Entry> {
+    items
+        .iter()
+        .filter(|item| nsh_base::text_view::link_url_matches_schemes(url, item.schemes.as_deref()))
+        .map(|item| Entry::action(item.id.clone(), item.label.clone()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
-    use super::{Ending, contains};
+    use super::{Ending, contains, filter_link_items, parse_link_items};
 
     #[test]
     fn no_menu_opens_until_every_dismissal_finished() {
@@ -710,5 +1117,19 @@ mod tests {
         assert!(contains(frame, CGPoint::new(109.0, 59.0)));
         assert!(!contains(frame, CGPoint::new(110.0, 30.0)));
         assert!(!contains(frame, CGPoint::new(50.0, 19.0)));
+    }
+
+    #[test]
+    fn link_items_filter_schemes_and_preserve_empty_scheme_list() {
+        let parsed = parse_link_items(&[
+            serde_json::json!({ "id": "openLink", "label": "Open Link" }),
+            serde_json::json!({ "id": "web", "label": "Open Web", "schemes": ["https"] }),
+            serde_json::json!({ "id": "file", "label": "Reveal", "schemes": ["path"] }),
+            serde_json::json!({ "id": "never", "label": "Never", "schemes": [] }),
+        ]);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(filter_link_items(&parsed, "https://example.com/x").len(), 2);
+        assert_eq!(filter_link_items(&parsed, "docs/guide.md").len(), 2);
+        assert_eq!(filter_link_items(&parsed, "mailto:a@b.com").len(), 1);
     }
 }

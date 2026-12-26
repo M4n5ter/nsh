@@ -111,8 +111,15 @@ final class ContextMenuComponent implements NshComponent {
             return;
         }
         boolean held = at != null;
-        anchor.setTranslationY(dropLine());
-        SystemMenus.Popup popup = SystemMenus.popup(context, night.getAsBoolean(), anchor, Gravity.END, title,
+        boolean pointAnchor = held && root.getWidth() == 0 && root.getHeight() == 0;
+        if (pointAnchor) {
+            placeAnchorAt(at);
+        } else {
+            anchor.setTranslationX(0);
+            anchor.setTranslationY(dropLine());
+        }
+        int gravity = pointAnchor ? Gravity.START : Gravity.END;
+        SystemMenus.Popup popup = SystemMenus.popup(context, night.getAsBoolean(), anchor, gravity, title,
                 items, e -> events.emit(e.closeOnSelect ? "select" : "selectOpen", e.id));
         popup.setOnDismissListener(() -> {
             if (shown != popup) return;
@@ -123,6 +130,17 @@ final class ContextMenuComponent implements NshComponent {
         if (held) root.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
         popup.show();
         events.emit("open", "touch");
+    }
+
+    /** Positions the 0x0 anchor at the surface point {@code pt} (in dp) for point-anchored menus. */
+    private void placeAnchorAt(float[] pt) {
+        View surface = surface();
+        int[] origin = new int[2], mine = new int[2];
+        surface.getLocationOnScreen(origin);
+        root.getLocationOnScreen(mine);
+        float density = context.getResources().getDisplayMetrics().density;
+        anchor.setTranslationX(origin[0] + pt[0] * density - mine[0]);
+        anchor.setTranslationY(origin[1] + pt[1] * density - mine[1]);
     }
 
     /**

@@ -3511,6 +3511,14 @@ impl Mounter {
                 Some(s) => {
                     if target.is_none() {
                         target = Some((id, v.retain()));
+                        if let Native::Text(tv) = &s.native {
+                            let local = v.convertPoint_fromView(point, Some(view));
+                            if let Some(link) = tv.link_at(local)
+                                && link.events.contains(EventKind::Touch)
+                            {
+                                path.push(link.node);
+                            }
+                        }
                     }
                     if s.events.contains(EventKind::Touch) {
                         path.push(id);
